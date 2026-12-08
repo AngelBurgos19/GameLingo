@@ -152,7 +152,7 @@ namespace GameLingo.Services
                     if (!nextBounds.HasValue)
                     {
                         Debug.WriteLine(
-                            "Expansion limit reached."
+                            "No valid additional capture available."
                         );
 
                         break;
@@ -183,10 +183,11 @@ namespace GameLingo.Services
                     try
                     {
                         next = DetectRegion(
-                            nextBounds.Value,
-                            cursorX,
-                            cursorY
-                        );
+                        nextBounds.Value,
+                        cursorX,
+                        cursorY,
+                        current
+                    );
                     }
                     catch (Exception ex)
                     {
@@ -242,10 +243,12 @@ namespace GameLingo.Services
             }
         }
 
+
         private DetectionResult DetectRegion(
             Rectangle bounds,
             int cursorX,
-            int cursorY)
+            int cursorY,
+            DetectionResult? previous = null)
         {
             Bitmap bitmap =
                 _screenCapture.CaptureRegion(bounds);
@@ -263,11 +266,24 @@ namespace GameLingo.Services
                 int localX = cursorX - bounds.X;
                 int localY = cursorY - bounds.Y;
 
-                var selected = TextBlockSelector.Select(
-                    regions,
-                    localX,
-                    localY
-                );
+                Rect? selected;
+
+                if (previous?.SelectedRegion != null)
+                {
+                    selected = SelectMatchingRegion(
+                        previous,
+                        regions,
+                        bounds
+                    );
+                }
+                else
+                {
+                    selected = TextBlockSelector.Select(
+                        regions,
+                        localX,
+                        localY
+                    );
+                }
 
                 return new DetectionResult(
                     bitmap,
@@ -284,6 +300,146 @@ namespace GameLingo.Services
                 throw;
             }
         }
+
+
+
+        private static Rect? SelectMatchingRegion(
+            DetectionResult previous,
+            IEnumerable<Rect> candidates,
+            Rectangle newBounds)
+        {
+            if (!previous.SelectedRegion.HasValue)
+                return null;
+
+            Rect oldRegion =
+                previous.SelectedRegion.Value;
+
+            var oldGeometry = TextGeometryService.Analyze(
+                oldRegion,
+                previous.Bounds.Width,
+                previous.Bounds.Height
+            );
+
+            bool vertical =
+                oldGeometry.Orientation ==
+                TextGeometryService.TextOrientation.Vertical;
+
+            var oldScreenRegion = new Rectangle(
+                previous.Bounds.X + oldRegion.X,
+                previous.Bounds.Y + oldRegion.Y,
+                oldRegion.Width,
+                oldRegion.Height
+            );
+
+            double oldArea =
+                (double)oldRegion.Width * oldRegion.Height;
+
+            if (oldArea <= 0)
+                return null;
+
+            int oldThickness = vertical
+                ? oldRegion.Width
+                : oldRegion.Height;
+
+            int oldLength = vertical
+                ? oldRegion.Height
+                : oldRegion.Width;
+
+            Rect? bestRegion = null;
+            double bestScore = double.NegativeInfinity;
+
+            foreach (var candidate in candidates)
+            {
+                var geometry = TextGeometryService.Analyze(
+                    candidate,
+                    newBounds.Width,
+                    newBounds.Height
+                );
+
+                if (geometry.Orientation != oldGeometry.Orientation)
+                    continue;
+
+                var screenRegion = new Rectangle(
+                    newBounds.X + candidate.X,
+                    newBounds.Y + candidate.Y,
+                    candidate.Width,
+                    candidate.Height
+                );
+
+                var intersection = Rectangle.Intersect(
+                    oldScreenRegion,
+                    screenRegion
+                );
+
+                double overlap =
+                    intersection.Width *
+                    (double)intersection.Height / oldArea;
+
+                if (overlap < 0.70)
+                    continue;
+
+                int thickness = vertical
+                    ? candidate.Width
+                    : candidate.Height;
+
+                if (thickness > oldThickness * 1.5)
+                    continue;
+
+                int length = vertical
+                    ? candidate.Height
+                    : candidate.Width;
+
+                double growth = Math.Clamp(
+                    (double)(length - oldLength) /
+                    Math.Max(1, oldLength),
+                    -1.0,
+                    2.0
+                );
+
+                double oldCenter = vertical
+                    ? oldScreenRegion.Left +
+                      oldScreenRegion.Width / 2.0
+                    : oldScreenRegion.Top +
+                      oldScreenRegion.Height / 2.0;
+
+                double newCenter = vertical
+                    ? screenRegion.Left +
+                      screenRegion.Width / 2.0
+                    : screenRegion.Top +
+                      screenRegion.Height / 2.0;
+
+                double centerOffset =
+                    Math.Abs(oldCenter - newCenter) /
+                    Math.Max(1, oldThickness);
+
+                double score =
+                    overlap * 2.0 +
+                    growth * 0.5 -
+                    centerOffset;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestRegion = candidate;
+                }
+            }
+
+            if (bestRegion.HasValue)
+            {
+                Debug.WriteLine(
+                    $"[Region matching] Score: {bestScore:F3}"
+                );
+            }
+            else
+            {
+                Debug.WriteLine(
+                    "[Region matching] No compatible region."
+                );
+            }
+
+            return bestRegion;
+        }
+
 
         private static bool IsBetterRegion(
             DetectionResult previous,
