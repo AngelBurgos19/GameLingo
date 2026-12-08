@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
 
@@ -27,7 +28,8 @@ namespace GameLingo.Services
             {
                 for (int x = 0; x < width; x++)
                 {
-                    float probability = output[0, 0, y, x];
+                    float probability =
+                        output[0, 0, y, x];
 
                     mask.Set<byte>(
                         y,
@@ -48,10 +50,19 @@ namespace GameLingo.Services
                 ContourApproximationModes.ApproxSimple
             );
 
-            var regions = new List<Rect>();
+            var rawRegions = new List<Rect>();
 
-            float scaleX = (float)originalWidth / width;
-            float scaleY = (float)originalHeight / height;
+            int inputWidth =
+                ImagePreprocessor.AlignDimension(originalWidth);
+
+            int inputHeight =
+                ImagePreprocessor.AlignDimension(originalHeight);
+
+            float scaleX =
+                (float)inputWidth / width;
+
+            float scaleY =
+                (float)inputHeight / height;
 
             foreach (var contour in contours)
             {
@@ -61,29 +72,83 @@ namespace GameLingo.Services
                 if (box.Width < 5 || box.Height < 5)
                     continue;
 
-                // Expand the detected region
-                int padding = Math.Max(2, box.Height / 3);
-
                 int left = Math.Max(
                     0,
-                    (int)((box.X - padding) * scaleX)
+                    (int)(box.X * scaleX)
                 );
 
                 int top = Math.Max(
                     0,
-                    (int)((box.Y - padding) * scaleY)
+                    (int)(box.Y * scaleY)
                 );
 
                 int right = Math.Min(
                     originalWidth,
                     (int)Math.Ceiling(
-                        (box.Right + padding) * scaleX)
+                        box.Right * scaleX
+                    )
                 );
 
                 int bottom = Math.Min(
                     originalHeight,
                     (int)Math.Ceiling(
-                        (box.Bottom + padding) * scaleY)
+                        box.Bottom * scaleY
+                    )
+                );
+
+                if (right <= left || bottom <= top)
+                    continue;
+
+                rawRegions.Add(new Rect(
+                    left,
+                    top,
+                    right - left,
+                    bottom - top
+                ));
+            }
+
+            // Merge vertical fragments
+            var mergedRegions =
+                TextRegionMerger.MergeVertical(
+                    rawRegions
+                );
+
+            Debug.WriteLine(
+                $"Raw regions: {rawRegions.Count}"
+            );
+
+            Debug.WriteLine(
+                $"Merged regions: {mergedRegions.Count}"
+            );
+
+            var regions = new List<Rect>();
+
+            foreach (var box in mergedRegions)
+            {
+                // Use the shortest side for padding
+                int padding = Math.Max(
+                    2,
+                    Math.Min(box.Width, box.Height) / 3
+                );
+
+                int left = Math.Max(
+                    0,
+                    box.X - padding
+                );
+
+                int top = Math.Max(
+                    0,
+                    box.Y - padding
+                );
+
+                int right = Math.Min(
+                    originalWidth,
+                    box.Right + padding
+                );
+
+                int bottom = Math.Min(
+                    originalHeight,
+                    box.Bottom + padding
                 );
 
                 regions.Add(new Rect(

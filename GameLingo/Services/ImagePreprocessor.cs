@@ -1,4 +1,5 @@
-﻿using System;
+﻿
+using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -8,29 +9,39 @@ namespace GameLingo.Services
 {
     public static class ImagePreprocessor
     {
-        public static DenseTensor<float> Process(
-            Bitmap source,
-            int width = 640,
-            int height = 352)
+        private const int Alignment = 32;
+
+        public static int AlignDimension(int value)
         {
-            using var resized = new Bitmap(
+            return ((value + Alignment - 1) / Alignment)
+                * Alignment;
+        }
+
+        public static DenseTensor<float> Process(Bitmap source)
+        {
+            int width = AlignDimension(source.Width);
+            int height = AlignDimension(source.Height);
+
+            using var padded = new Bitmap(
                 width,
                 height,
                 PixelFormat.Format24bppRgb
             );
 
-            using (var graphics = Graphics.FromImage(resized))
+            using (var graphics = Graphics.FromImage(padded))
             {
-                graphics.DrawImage(
-                    source, 0, 0, width, height
-                );
+                // Fill padding with a neutral background
+                graphics.Clear(Color.FromArgb(127, 127, 127));
+
+                // Preserve original image dimensions
+                graphics.DrawImageUnscaled(source, 0, 0);
             }
 
             var tensor = new DenseTensor<float>(
                 new[] { 1, 3, height, width }
             );
 
-            var data = resized.LockBits(
+            var data = padded.LockBits(
                 new Rectangle(0, 0, width, height),
                 ImageLockMode.ReadOnly,
                 PixelFormat.Format24bppRgb
@@ -70,7 +81,7 @@ namespace GameLingo.Services
             }
             finally
             {
-                resized.UnlockBits(data);
+                padded.UnlockBits(data);
             }
 
             return tensor;

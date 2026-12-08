@@ -88,25 +88,39 @@ namespace GameLingo.Services
                 .ToArray();
         }
 
+
         public string Recognize(System.Drawing.Bitmap bitmap)
         {
             var stopwatch = Stopwatch.StartNew();
 
-            var tensor = RecognitionPreprocessor.Process(bitmap);
+            bool isVertical =
+                TextOrientationService.IsVertical(bitmap);
 
-            var inputs = new[]
-            {
-        NamedOnnxValue.CreateFromTensor("x", tensor)
-    };
-
-            using var results = _session.Run(inputs);
-
-            var output = results.First().AsTensor<float>();
-
-            string text = CTCDecoder.Decode(
-                output,
-                _characters
+            Debug.WriteLine(
+                $"Text region: {bitmap.Width}x{bitmap.Height}"
             );
+
+            Debug.WriteLine(
+                $"Orientation: {(isVertical ? "Vertical" : "Horizontal")}"
+            );
+
+            string text;
+
+            if (isVertical)
+            {
+                using var rotated =
+                    (System.Drawing.Bitmap)bitmap.Clone();
+
+                rotated.RotateFlip(
+                    System.Drawing.RotateFlipType.Rotate270FlipNone
+                );
+
+                text = RecognizeInternal(rotated);
+            }
+            else
+            {
+                text = RecognizeInternal(bitmap);
+            }
 
             stopwatch.Stop();
 
@@ -118,6 +132,28 @@ namespace GameLingo.Services
 
             return text;
         }
+
+        private string RecognizeInternal(
+            System.Drawing.Bitmap bitmap)
+        {
+            var tensor =
+                RecognitionPreprocessor.Process(bitmap);
+
+            var inputs = new[]
+            {
+        NamedOnnxValue.CreateFromTensor("x", tensor)
+    };
+
+            using var results = _session.Run(inputs);
+
+            var output = results.First().AsTensor<float>();
+
+            return CTCDecoder.Decode(
+                output,
+                _characters
+            );
+        }
+
         public void Dispose()
         {
             _session.Dispose();

@@ -9,31 +9,45 @@ namespace GameLingo.Services
         public Bitmap CaptureAroundCursor(
             int cursorX,
             int cursorY,
-            int width = 640,
-            int height = 360)
+            int width = 480,
+            int height = 480)
         {
-            if (width <= 0 || height <= 0)
+            var bounds = new Rectangle(
+                cursorX - width / 2,
+                cursorY - height / 2,
+                width,
+                height
+            );
+
+            return CaptureRegion(bounds);
+        }
+
+        public Bitmap CaptureRegion(Rectangle bounds)
+        {
+            if (bounds.Width <= 0 ||
+                bounds.Height <= 0)
             {
                 throw new ArgumentException(
-                    "Capture dimensions must be positive.");
+                    "Capture dimensions must be positive."
+                );
             }
 
-            int x = cursorX - width / 2;
-            int y = cursorY - height / 2;
-
-            Bitmap bitmap = new Bitmap(width, height);
+            var bitmap = new Bitmap(
+                bounds.Width,
+                bounds.Height
+            );
 
             try
             {
-                using Graphics graphics =
+                using var graphics =
                     Graphics.FromImage(bitmap);
 
                 graphics.CopyFromScreen(
-                    x,
-                    y,
+                    bounds.X,
+                    bounds.Y,
                     0,
                     0,
-                    new Size(width, height),
+                    bounds.Size,
                     CopyPixelOperation.SourceCopy
                 );
 

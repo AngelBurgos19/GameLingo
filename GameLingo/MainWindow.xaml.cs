@@ -27,6 +27,8 @@ namespace GameLingo
 
         private TextDetectionService? _textDetector;
         private TextRecognitionService? _textRecognizer;
+
+        private AdaptiveDetectionService? _adaptiveDetector;
         private DeepLTranslationService? _translator;
 
         // Mouse tracking
@@ -56,6 +58,7 @@ namespace GameLingo
 
             _timer.Interval = TimeSpan.FromMilliseconds(50);
             _timer.Tick += UpdateMousePosition;
+
 
             StatusText.Text = "Listo para iniciar";
 
@@ -88,6 +91,13 @@ namespace GameLingo
                 _textDetector = new TextDetectionService();
 
                 Debug.WriteLine("Detection model loaded!");
+
+                _adaptiveDetector = new AdaptiveDetectionService(
+                    _screenCapture,
+                    _textDetector
+                );
+
+                Debug.WriteLine("Adaptive detection initialized!");
 
                 Debug.WriteLine("Loading recognition model...");
 
@@ -327,6 +337,7 @@ namespace GameLingo
 
 
         // Main OCR pipeline
+
         private async void UpdateMousePosition(
             object? sender,
             EventArgs e)
@@ -346,7 +357,6 @@ namespace GameLingo
                 position.X != _lastPosition.X ||
                 position.Y != _lastPosition.Y;
 
-            // Cancel outdated translations
             if (hasMoved)
             {
                 CancelTranslation();
@@ -361,7 +371,6 @@ namespace GameLingo
                 return;
             }
 
-            // Wait until cursor remains still
             if (_idleTimer.ElapsedMilliseconds < 300 ||
                 _hasCaptured)
             {
@@ -370,77 +379,86 @@ namespace GameLingo
 
             _hasCaptured = true;
 
-            // Ignore our own application window
             if (IsCursorOverGameLingo(position))
                 return;
+
+            if (_adaptiveDetector == null ||
+                _textRecognizer == null)
+            {
+                return;
+            }
 
             string recognizedText = string.Empty;
 
             try
             {
-                using (var bitmap =
-                    _screenCapture.CaptureAroundCursor(
-                        position.X,
-                        position.Y
-                    ))
+                var stopwatch = Stopwatch.StartNew();
+
+                using (var detection = _adaptiveDetector.Detect(
+                    position.X,
+                    position.Y))
                 {
-                    if (_textDetector == null)
-                        return;
-
-                    var stopwatch = Stopwatch.StartNew();
-
-                    // Text detection
-                    var result = _textDetector.Detect(bitmap);
-
-                    var regions = TextPostprocessor.Process(
-                        result,
-                        bitmap.Width,
-                        bitmap.Height
-                    );
-
-                    int localX = bitmap.Width / 2;
-                    int localY = bitmap.Height / 2;
-
-                    // Select text under cursor
-                    var selected = TextBlockSelector.Select(
-                        regions,
-                        localX,
-                        localY
-                    );
-
                     stopwatch.Stop();
+
+                    var bitmap = detection.Bitmap;
+                    var regions = detection.Regions;
+                    var selected = detection.SelectedRegion;
+
+                    int localX = detection.LocalX;
+                    int localY = detection.LocalY;
+
+                    Debug.WriteLine(
+                        $"Final capture: {bitmap.Width}x{bitmap.Height}"
+                    );
+
+                    Debug.WriteLine(
+                        $"Accepted expansions: {detection.ExpansionCount}"
+                    );
+
+                    Debug.WriteLine(
+                        $"Total adaptive detection: " +
+                        $"{stopwatch.ElapsedMilliseconds} ms"
+                    );
+
+                    // Do not recognize text if the cursor moved.
+                    var latestPosition = _mouseTracker.GetPosition();
+
+                    if (latestPosition.X != position.X ||
+                        latestPosition.Y != position.Y)
+                    {
+                        _hasCaptured = false;
+                        _lastPosition = latestPosition;
+                        _idleTimer.Restart();
+
+                        return;
+                    }
 
                     if (selected.HasValue)
                     {
-                        using var croppedText =
-                            TextCropService.Crop(
-                                bitmap,
-                                selected.Value
-                            );
+                        using var croppedText = TextCropService.Crop(
+                            bitmap,
+                            selected.Value
+                        );
 
-                        // Only generate previews in development mode
                         if (!_isCompact)
                         {
                             SelectedTextPreview.Source =
                                 ConvertToBitmapImage(croppedText);
                         }
 
-                        if (_textRecognizer != null)
+                        // Recognition runs only once,
+                        // after adaptive detection is complete.
+                        recognizedText =
+                            _textRecognizer.Recognize(croppedText);
+
+                        Debug.WriteLine(
+                            $"OCR Result: {recognizedText}"
+                        );
+
+                        if (!_isCompact)
                         {
-                            recognizedText =
-                                _textRecognizer.Recognize(
-                                    croppedText
-                                );
-
-                            Debug.WriteLine(
-                                $"OCR Result: {recognizedText}"
-                            );
-
-                            if (!_isCompact)
-                            {
-                                RecognizedTextBlock.Text =
-                                    recognizedText;
-                            }
+                            RecognizedTextBlock.Text =
+                                recognizedText;
                         }
                     }
                     else
@@ -452,7 +470,7 @@ namespace GameLingo
                         }
                     }
 
-                    // Skip debug rendering in compact mode
+                    // Development preview
                     if (!_isCompact)
                     {
                         using (var graphics =
@@ -509,11 +527,23 @@ namespace GameLingo
                         StatusText.Text =
                             $"Detection: {stopwatch.ElapsedMilliseconds} ms" +
                             $" | Regions: {regions.Count}" +
-                            $" | Selected: {(selected.HasValue ? "Yes" : "No")}";
+                            $" | Expansions: {detection.ExpansionCount}";
                     }
                 }
 
-                // Translate only Japanese text
+                // Verify cursor position again before translation.
+                var finalPosition = _mouseTracker.GetPosition();
+
+                if (finalPosition.X != position.X ||
+                    finalPosition.Y != position.Y)
+                {
+                    _hasCaptured = false;
+                    _lastPosition = finalPosition;
+                    _idleTimer.Restart();
+
+                    return;
+                }
+
                 if (!string.IsNullOrWhiteSpace(recognizedText) &&
                     ContainsJapanese(recognizedText))
                 {
@@ -530,6 +560,7 @@ namespace GameLingo
                 }
             }
         }
+
 
         // Asynchronous translation
 
