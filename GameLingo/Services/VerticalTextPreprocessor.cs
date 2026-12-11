@@ -9,7 +9,6 @@ using System.Linq;
 using OpenCvSharp;
 
 using Rectangle = System.Drawing.Rectangle;
-using Size = OpenCvSharp.Size;
 
 namespace GameLingo.Services
 {
@@ -17,10 +16,25 @@ namespace GameLingo.Services
     {
         private const int MaxCharacters = 128;
 
+        private const double MaxSegmentHeight = 1.55;
+        private const double MinSplitHeight = 0.40;
+        private const double MaxValleyRatio = 0.30;
+
         public static Bitmap? Process(Bitmap source)
         {
+            return Process(source, out _);
+        }
+
+        public static Bitmap? Process(
+            Bitmap source,
+            out int estimatedCharacters)
+        {
+            estimatedCharacters = 0;
+
             if (source.Width < 3 || source.Height < 3)
                 return null;
+
+            var stopwatch = Stopwatch.StartNew();
 
             using var stream = new MemoryStream();
 
@@ -30,6 +44,9 @@ namespace GameLingo.Services
                 stream.ToArray(),
                 ImreadModes.Color
             );
+
+            if (image.Empty())
+                return null;
 
             using var gray = new Mat();
 
@@ -50,18 +67,13 @@ namespace GameLingo.Services
                 ThresholdTypes.Otsu
             );
 
-            // Ensure foreground pixels are white.
             double whiteRatio =
                 (double)Cv2.CountNonZero(binary) /
                 (binary.Rows * binary.Cols);
 
             if (whiteRatio > 0.5)
-            {
                 Cv2.BitwiseNot(binary, binary);
-            }
 
-            // Estimate character size using
-            // the width of the foreground.
             using var points = new Mat();
 
             Cv2.FindNonZero(binary, points);
@@ -71,83 +83,241 @@ namespace GameLingo.Services
 
             var foreground = Cv2.BoundingRect(points);
 
-            double characterSize = Math.Clamp(
-                foreground.Width,
-                3,
-                source.Width
-            );
+            double characterSize =
+                EstimateCharacterSize(
+                    binary,
+                    foreground
+                );
 
-            var projection = CalculateProjection(binary);
+            var projection =
+                CalculateProjection(binary);
 
             var segments = FindSegments(
                 projection,
                 characterSize,
-                source.Width
+                foreground.Width
             );
 
-            if (segments.Count < 2 ||
-                segments.Count > MaxCharacters)
+            Debug.WriteLine(
+                $"[Vertical V2] Character size: " +
+                $"{characterSize:F1} px"
+            );
+
+            Debug.WriteLine(
+                $"[Vertical V2] Initial segments: " +
+                $"{segments.Count}"
+            );
+
+            segments = MergeSmallSegments(
+                segments,
+                characterSize
+            );
+
+            segments = SplitLargeSegments(
+                segments,
+                projection,
+                characterSize
+            );
+
+            if (!ValidateSegments(
+                segments,
+                characterSize))
             {
                 Debug.WriteLine(
-                    "Vertical segmentation unavailable."
+                    "[Vertical V2] Segmentation rejected."
                 );
 
                 return null;
             }
 
             Debug.WriteLine(
-                $"Estimated character size: " +
-                $"{characterSize:F1} px"
-            );
-
-            Debug.WriteLine(
-                $"Vertical segments: {segments.Count}"
+                $"[Vertical V2] Final segments: " +
+                $"{segments.Count}"
             );
 
             foreach (var segment in segments)
             {
                 Debug.WriteLine(
-                    $"Segment: Y={segment.Start}, " +
+                    $"[Vertical V2] Segment: " +
+                    $"Y={segment.Start}, " +
                     $"Height={segment.Height}"
                 );
             }
 
-            return Reconstruct(
+            var result = Reconstruct(
                 source,
                 segments,
-                characterSize
+                characterSize,
+                foreground
             );
+
+            // NEW: expose the estimated character count.
+            estimatedCharacters = segments.Count;
+
+            stopwatch.Stop();
+
+            Debug.WriteLine(
+                $"[Vertical V2] Preprocessing time: " +
+                $"{stopwatch.Elapsed.TotalMilliseconds:F2} ms"
+            );
+
+            return result;
         }
 
-        private static int[] CalculateProjection(Mat binary)
+        // --------------------------------------------
+        // Character size estimation
+        // --------------------------------------------
+
+        private static double EstimateCharacterSize(
+            Mat binary,
+            OpenCvSharp.Rect foreground)
         {
+            double referenceWidth =
+                Math.Max(3, foreground.Width);
+
+            using var labels = new Mat();
+            using var stats = new Mat();
+            using var centroids = new Mat();
+
+            int count = Cv2.ConnectedComponentsWithStats(
+                binary,
+                labels,
+                stats,
+                centroids
+            );
+
+            var sizes = new List<double>();
+
+            // Component zero represents the background.
+            for (int i = 1; i < count; i++)
+            {
+                int width = stats.At<int>(i, 2);
+                int height = stats.At<int>(i, 3);
+                int area = stats.At<int>(i, 4);
+
+                if (area < 4)
+                    continue;
+
+                if (width < referenceWidth * 0.40)
+                    continue;
+
+                if (height < referenceWidth * 0.40)
+                    continue;
+
+                if (height > referenceWidth * 1.40)
+                    continue;
+
+                if (width > height * 2.5 ||
+                    height > width * 2.5)
+                {
+                    continue;
+                }
+
+                sizes.Add(
+                    Math.Max(width, height)
+                );
+            }
+
+            if (sizes.Count < 2)
+            {
+                Debug.WriteLine(
+                    "[Vertical V2] Using foreground width."
+                );
+
+                return referenceWidth;
+            }
+
+            sizes.Sort();
+
+            double median = Median(sizes);
+
+            double estimatedSize =
+                median * 0.70 +
+                referenceWidth * 0.30;
+
+            estimatedSize = Math.Clamp(
+                estimatedSize,
+                referenceWidth * 0.55,
+                referenceWidth * 1.25
+            );
+
+            Debug.WriteLine(
+                $"[Vertical V2] Valid components: " +
+                $"{sizes.Count}"
+            );
+
+            Debug.WriteLine(
+                $"[Vertical V2] Component median: " +
+                $"{median:F1} px"
+            );
+
+            return estimatedSize;
+        }
+
+        private static double Median(List<double> values)
+        {
+            int middle = values.Count / 2;
+
+            if (values.Count % 2 != 0)
+                return values[middle];
+
+            return (
+                values[middle - 1] +
+                values[middle]
+            ) / 2.0;
+        }
+
+        // --------------------------------------------
+        // Horizontal projection
+        // --------------------------------------------
+
+        private static int[] CalculateProjection(
+            Mat binary)
+        {
+            using var reduced = new Mat();
+
+            Cv2.Reduce(
+                binary,
+                reduced,
+                ReduceDimension.Column,
+                ReduceTypes.Sum,
+                MatType.CV_32S
+            );
+
             var projection = new int[binary.Rows];
 
             for (int y = 0; y < binary.Rows; y++)
             {
-                using var row = binary.Row(y);
-
-                projection[y] = Cv2.CountNonZero(row);
+                projection[y] =
+                    reduced.At<int>(y, 0) / 255;
             }
 
             return projection;
         }
 
+        // --------------------------------------------
+        // Initial segmentation
+        // --------------------------------------------
+
         private static List<Segment> FindSegments(
             int[] projection,
             double characterSize,
-            int imageWidth)
+            int foregroundWidth)
         {
             var segments = new List<Segment>();
 
             int threshold = Math.Max(
                 1,
-                (int)Math.Round(imageWidth * 0.015)
+                (int)Math.Round(
+                    foregroundWidth * 0.015
+                )
             );
 
             int maxInternalGap = Math.Max(
                 1,
-                (int)Math.Round(characterSize * 0.08)
+                (int)Math.Round(
+                    characterSize * 0.04
+                )
             );
 
             int start = -1;
@@ -165,8 +335,9 @@ namespace GameLingo.Services
 
                     lastForeground = y;
                 }
-                else if (start >= 0 &&
-                         y - lastForeground > maxInternalGap)
+                else if (
+                    start >= 0 &&
+                    y - lastForeground > maxInternalGap)
                 {
                     segments.Add(
                         new Segment(
@@ -190,12 +361,12 @@ namespace GameLingo.Services
                 );
             }
 
-            return MergeSmallSegments(
-                segments,
-                characterSize
-            );
+            return segments;
         }
 
+        // --------------------------------------------
+        // Merge fragmented characters
+        // --------------------------------------------
 
         private static List<Segment> MergeSmallSegments(
             List<Segment> segments,
@@ -213,7 +384,8 @@ namespace GameLingo.Services
 
                 var previous = merged[^1];
 
-                int gap = current.Start - previous.End;
+                int gap =
+                    current.Start - previous.End;
 
                 int combinedHeight =
                     current.End - previous.Start;
@@ -222,15 +394,29 @@ namespace GameLingo.Services
                     previous.Height <= characterSize * 0.45 &&
                     current.Height <= characterSize * 0.45;
 
+                bool tinyComponent =
+                    Math.Min(
+                        previous.Height,
+                        current.Height
+                    ) <= characterSize * 0.18;
+
                 bool closeEnough =
                     gap <= characterSize * 0.25;
 
-                bool fitsCharacter =
-                    combinedHeight <= characterSize * 1.20;
+                bool veryClose =
+                    gap <= characterSize * 0.08;
 
-                if (bothSmall &&
-                    closeEnough &&
-                    fitsCharacter)
+                bool fitsCharacter =
+                    combinedHeight <= characterSize * 1.15;
+
+                bool shouldMerge =
+                    fitsCharacter &&
+                    (
+                        (bothSmall && closeEnough) ||
+                        (tinyComponent && veryClose)
+                    );
+
+                if (shouldMerge)
                 {
                     merged[^1] = new Segment(
                         previous.Start,
@@ -238,7 +424,7 @@ namespace GameLingo.Services
                     );
 
                     Debug.WriteLine(
-                        $"Merged character components: " +
+                        $"[Vertical V2] Merged: " +
                         $"{previous.Height} + " +
                         $"{gap} + " +
                         $"{current.Height} = " +
@@ -254,43 +440,319 @@ namespace GameLingo.Services
             return merged;
         }
 
+        // --------------------------------------------
+        // Split joined characters
+        // --------------------------------------------
 
-        private static Bitmap? Reconstruct(
-            Bitmap source,
+        private static List<Segment> SplitLargeSegments(
+            List<Segment> segments,
+            int[] projection,
+            double characterSize)
+        {
+            var result = new List<Segment>();
+
+            foreach (var segment in segments)
+            {
+                SplitSegment(
+                    segment,
+                    projection,
+                    characterSize,
+                    result,
+                    depth: 0
+                );
+            }
+
+            return result;
+        }
+
+        private static void SplitSegment(
+            Segment segment,
+            int[] projection,
+            double characterSize,
+            List<Segment> result,
+            int depth)
+        {
+            if (segment.Height <=
+                characterSize * MaxSegmentHeight ||
+                depth >= 8)
+            {
+                result.Add(segment);
+                return;
+            }
+
+            int? splitPosition = FindBestSplit(
+                segment,
+                projection,
+                characterSize
+            );
+
+            if (!splitPosition.HasValue)
+            {
+                Debug.WriteLine(
+                    $"[Vertical V2] No reliable split: " +
+                    $"{segment.Height} px"
+                );
+
+                result.Add(segment);
+                return;
+            }
+
+            int split = splitPosition.Value;
+
+            var first = TrimSegment(
+                new Segment(segment.Start, split),
+                projection
+            );
+
+            var second = TrimSegment(
+                new Segment(split, segment.End),
+                projection
+            );
+
+            if (first.Height <
+                    characterSize * MinSplitHeight ||
+                second.Height <
+                    characterSize * MinSplitHeight)
+            {
+                result.Add(segment);
+                return;
+            }
+
+            Debug.WriteLine(
+                $"[Vertical V2] Split: " +
+                $"{segment.Height} -> " +
+                $"{first.Height} + " +
+                $"{second.Height} px"
+            );
+
+            SplitSegment(
+                first,
+                projection,
+                characterSize,
+                result,
+                depth + 1
+            );
+
+            SplitSegment(
+                second,
+                projection,
+                characterSize,
+                result,
+                depth + 1
+            );
+        }
+
+        private static int? FindBestSplit(
+            Segment segment,
+            int[] projection,
+            double characterSize)
+        {
+            int estimatedCount = Math.Max(
+                2,
+                (int)Math.Round(
+                    segment.Height / characterSize
+                )
+            );
+
+            double expectedPosition =
+                segment.Start +
+                (double)segment.Height /
+                estimatedCount;
+
+            int searchRadius = Math.Max(
+                2,
+                (int)Math.Round(
+                    characterSize * 0.30
+                )
+            );
+
+            int minimumHeight = Math.Max(
+                1,
+                (int)Math.Ceiling(
+                    characterSize * MinSplitHeight
+                )
+            );
+
+            int start = Math.Max(
+                segment.Start + minimumHeight,
+                (int)expectedPosition - searchRadius
+            );
+
+            int end = Math.Min(
+                segment.End - minimumHeight,
+                (int)expectedPosition + searchRadius
+            );
+
+            if (start > end)
+                return null;
+
+            int peak = 0;
+
+            for (int y = segment.Start;
+                y < segment.End;
+                y++)
+            {
+                peak = Math.Max(
+                    peak,
+                    projection[y]
+                );
+            }
+
+            if (peak == 0)
+                return null;
+
+            double bestCost =
+                double.PositiveInfinity;
+
+            int bestPosition = -1;
+
+            for (int y = start; y <= end; y++)
+            {
+                double density =
+                    (
+                        (double)projection[y - 1] +
+                        projection[y]
+                    ) / (2.0 * peak);
+
+                if (density > MaxValleyRatio)
+                    continue;
+
+                double distance =
+                    Math.Abs(
+                        y - expectedPosition
+                    ) / characterSize;
+
+                double cost =
+                    density + distance * 0.35;
+
+                if (cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestPosition = y;
+                }
+            }
+
+            return bestPosition >= 0
+                ? bestPosition
+                : null;
+        }
+
+        private static Segment TrimSegment(
+            Segment segment,
+            int[] projection)
+        {
+            int start = segment.Start;
+            int end = segment.End;
+
+            while (start < end &&
+                   projection[start] == 0)
+            {
+                start++;
+            }
+
+            while (end > start &&
+                   projection[end - 1] == 0)
+            {
+                end--;
+            }
+
+            return new Segment(start, end);
+        }
+
+        // --------------------------------------------
+        // Geometry validation
+        // --------------------------------------------
+
+        private static bool ValidateSegments(
             List<Segment> segments,
             double characterSize)
         {
-            int tallest = segments.Max(s => s.Height);
-
-            // Reject probable joined characters.
-            if (tallest > characterSize * 1.8)
+            if (segments.Count < 2 ||
+                segments.Count > MaxCharacters)
             {
-                Debug.WriteLine(
-                    "Vertical segmentation rejected: " +
-                    "possible joined characters."
-                );
-
-                return null;
+                return false;
             }
+
+            int previousEnd = -1;
+
+            foreach (var segment in segments)
+            {
+                if (segment.Height <= 0)
+                    return false;
+
+                if (segment.Start < previousEnd)
+                    return false;
+
+                if (segment.Height >
+                    characterSize * 1.65)
+                {
+                    Debug.WriteLine(
+                        "[Vertical V2] Oversized segment: " +
+                        $"{segment.Height} px"
+                    );
+
+                    return false;
+                }
+
+                previousEnd = segment.End;
+            }
+
+            return true;
+        }
+
+        // --------------------------------------------
+        // Horizontal reconstruction
+        // --------------------------------------------
+
+        private static Bitmap Reconstruct(
+            Bitmap source,
+            List<Segment> segments,
+            double characterSize,
+            OpenCvSharp.Rect foreground)
+        {
+            int tallest = segments.Max(
+                s => s.Height
+            );
 
             int padding = Math.Max(
                 2,
-                (int)Math.Round(characterSize * 0.08)
+                (int)Math.Round(
+                    characterSize * 0.08
+                )
             );
 
-            int cellSize = Math.Max(
+            int cropLeft = Math.Max(
+                0,
+                foreground.X - padding
+            );
+
+            int cropRight = Math.Min(
                 source.Width,
-                tallest
+                foreground.Right + padding
+            );
+
+            int cropWidth =
+                cropRight - cropLeft;
+
+            int cellSize = Math.Max(
+                cropWidth,
+                Math.Max(
+                    tallest,
+                    (int)Math.Ceiling(characterSize)
+                )
             ) + padding * 2;
 
             int spacing = Math.Max(
                 1,
-                (int)Math.Round(characterSize * 0.04)
+                (int)Math.Round(
+                    characterSize * 0.04
+                )
             );
 
-            int outputWidth =
+            int outputWidth = checked(
                 cellSize * segments.Count +
-                spacing * (segments.Count - 1);
+                spacing * (segments.Count - 1)
+            );
 
             var result = new Bitmap(
                 outputWidth,
@@ -312,16 +774,16 @@ namespace GameLingo.Services
                 foreach (var segment in segments)
                 {
                     var sourceRect = new Rectangle(
-                        0,
+                        cropLeft,
                         segment.Start,
-                        source.Width,
+                        cropWidth,
                         segment.Height
                     );
 
                     var destinationRect = new Rectangle(
-                        x + (cellSize - source.Width) / 2,
+                        x + (cellSize - cropWidth) / 2,
                         (cellSize - segment.Height) / 2,
-                        source.Width,
+                        cropWidth,
                         segment.Height
                     );
 
@@ -336,7 +798,7 @@ namespace GameLingo.Services
                 }
 
                 Debug.WriteLine(
-                    $"Reconstructed image: " +
+                    $"[Vertical V2] Reconstructed image: " +
                     $"{result.Width}x{result.Height}"
                 );
 
@@ -349,7 +811,8 @@ namespace GameLingo.Services
             }
         }
 
-        private static Color EstimateBackground(Bitmap source)
+        private static Color EstimateBackground(
+            Bitmap source)
         {
             var colors = new[]
             {

@@ -1,7 +1,9 @@
-﻿
-using GameLingo.Services;
+﻿using GameLingo.Services;
+using GameLingo.Models;
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.Text;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -388,7 +390,10 @@ namespace GameLingo
                 return;
             }
 
+            RecognitionResult recognition = RecognitionResult.Empty;
             string recognizedText = string.Empty;
+            bool groupRejected = false;
+            bool groupTemporary = false;
 
             try
             {
@@ -433,41 +438,85 @@ namespace GameLingo
                         return;
                     }
 
+                    var group = new List<OpenCvSharp.Rect>();
+
                     if (selected.HasValue)
                     {
-                        using var croppedText = TextCropService.Crop(
-                            bitmap,
-                            selected.Value
-                        );
+                        group = TextGroupService.Group(regions, selected.Value);
+                        var groupBounds = TextGroupService.GetBounds(group);
 
                         if (!_isCompact)
                         {
-                            SelectedTextPreview.Source =
-                                ConvertToBitmapImage(croppedText);
+                            using var preview = TextCropService.Crop(bitmap, groupBounds);
+                            SelectedTextPreview.Source = ConvertToBitmapImage(preview);
                         }
 
-                        // Recognition runs only once,
-                        // after adaptive detection is complete.
-                        recognizedText =
-                            _textRecognizer.Recognize(croppedText);
+                        var groupTimer = Stopwatch.StartNew();
+                        var text = new StringBuilder();
+                        var characters = new List<CharacterConfidence>();
+                        double confidenceSum = 0;
+                        double minimumConfidence = 1;
+                        int characterCount = 0;
+                        bool rejected = false;
+                        bool temporary = false;
 
-                        Debug.WriteLine(
-                            $"OCR Result: {recognizedText}"
-                        );
-
-                        if (!_isCompact)
+                        foreach (var column in group)
                         {
-                            RecognizedTextBlock.Text =
-                                recognizedText;
+                            var cursor = _mouseTracker.GetPosition();
+                            if (cursor.X != position.X || cursor.Y != position.Y)
+                            {
+                                _hasCaptured = false;
+                                _lastPosition = cursor;
+                                _idleTimer.Restart();
+                                return;
+                            }
+
+                            using var crop = TextCropService.Crop(bitmap, column);
+                            var result = _textRecognizer.RecognizeWithConfidence(crop);
+                            var columnQuality = RecognitionQualityService.Evaluate(result);
+                            Debug.WriteLine($"[Group OCR] {result.Text} | {result.Confidence:P2} | {columnQuality}");
+
+                            if (result.IsEmpty || result.CharacterCount == 0 ||
+                                columnQuality == RecognitionQuality.Rejected)
+                            {
+                                rejected = true;
+                                break;
+                            }
+
+                            temporary |= columnQuality == RecognitionQuality.Temporary;
+                            text.Append(result.Text.Trim());
+                            characters.AddRange(result.Characters);
+                            int count = 0;
+                            foreach (var character in result.Characters)
+                                if (!string.IsNullOrWhiteSpace(character.Character))
+                                    count++;
+                            confidenceSum += result.Confidence * count;
+                            characterCount += count;
+                            minimumConfidence = Math.Min(minimumConfidence, result.MinConfidence);
                         }
+
+                        if (!rejected && characterCount > 0)
+                        {
+                            recognition = new RecognitionResult(
+                                text.ToString(), confidenceSum / characterCount,
+                                minimumConfidence, characters.AsReadOnly());
+                            recognizedText = recognition.Text;
+                            groupTemporary = temporary;
+                        }
+                        else
+                        {
+                            groupRejected = true;
+                        }
+
+                        groupTimer.Stop();
+                        Debug.WriteLine($"[Group OCR] Columns: {group.Count} | Time: {groupTimer.ElapsedMilliseconds} ms | Text: {recognizedText}");
+                        if (!_isCompact)
+                            RecognizedTextBlock.Text = groupRejected ? "Diálogo incompleto o de baja confianza" : recognizedText;
                     }
-                    else
+                    else if (!_isCompact)
                     {
-                        if (!_isCompact)
-                        {
-                            SelectedTextPreview.Source = null;
-                            RecognizedTextBlock.Text = "—";
-                        }
+                        SelectedTextPreview.Source = null;
+                        RecognizedTextBlock.Text = "—";
                     }
 
                     // Development preview
@@ -512,6 +561,13 @@ namespace GameLingo
                                 );
                             }
 
+                            if (group.Count > 0)
+                            {
+                                using var bluePen = new System.Drawing.Pen(System.Drawing.Color.DodgerBlue, 3);
+                                var bounds = TextGroupService.GetBounds(group);
+                                graphics.DrawRectangle(bluePen, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+                            }
+
                             graphics.FillEllipse(
                                 System.Drawing.Brushes.Yellow,
                                 localX - 3,
@@ -527,6 +583,7 @@ namespace GameLingo
                         StatusText.Text =
                             $"Detection: {stopwatch.ElapsedMilliseconds} ms" +
                             $" | Regions: {regions.Count}" +
+                            $" | Columns: {group.Count}" +
                             $" | Expansions: {detection.ExpansionCount}";
                     }
                 }
@@ -544,10 +601,34 @@ namespace GameLingo
                     return;
                 }
 
+                if (groupRejected)
+                {
+                    StatusText.Text = "Diálogo incompleto o de baja confianza";
+                    TranslatedTextBlock.Text = string.Empty;
+                    return;
+                }
+
                 if (!string.IsNullOrWhiteSpace(recognizedText) &&
                     ContainsJapanese(recognizedText))
                 {
-                    await TranslateTextAsync(recognizedText);
+                    var quality = RecognitionQualityService.Evaluate(recognition);
+                    if (groupTemporary && quality == RecognitionQuality.Persistent)
+                        quality = RecognitionQuality.Temporary;
+
+                    Debug.WriteLine(
+                        $"[Quality] Average: {recognition.Confidence:P2}" +
+                        $" | Minimum: {recognition.MinConfidence:P2}" +
+                        $" | Decision: {quality}"
+                    );
+
+                    if (quality == RecognitionQuality.Rejected)
+                    {
+                        StatusText.Text = "OCR de baja confianza";
+                        TranslatedTextBlock.Text = string.Empty;
+                        return;
+                    }
+
+                    await TranslateTextAsync(recognizedText, quality);
                 }
             }
             catch (Exception ex)
@@ -565,11 +646,14 @@ namespace GameLingo
         // Asynchronous translation
 
 
-        private async Task TranslateTextAsync(string text)
+        private async Task TranslateTextAsync(
+            string text,
+            RecognitionQuality quality)
         {
             if (!_isRunning ||
                 _isClosed ||
-                string.IsNullOrWhiteSpace(text))
+                string.IsNullOrWhiteSpace(text) ||
+                quality == RecognitionQuality.Rejected)
             {
                 return;
             }
@@ -726,7 +810,8 @@ namespace GameLingo
                 );
 
                 // Save in SQLite without blocking the UI
-                if (_sqliteCache is { } database)
+                if (quality == RecognitionQuality.Persistent &&
+                    _sqliteCache is { } database)
                 {
                     try
                     {

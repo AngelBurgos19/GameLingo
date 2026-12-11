@@ -9,8 +9,8 @@ namespace GameLingo.Services
 {
     public sealed class AdaptiveDetectionService
     {
-        private const int InitialWidth = 480;
-        private const int InitialHeight = 480;
+        private const int InitialWidth = 320;
+        private const int InitialHeight = 320;
 
         private readonly ScreenCaptureService _screenCapture;
         private readonly TextDetectionService _textDetector;
@@ -61,6 +61,8 @@ namespace GameLingo.Services
             }
         }
 
+
+
         public DetectionResult Detect(int cursorX, int cursorY)
         {
             Rectangle screenBounds =
@@ -81,10 +83,22 @@ namespace GameLingo.Services
                 screenBounds
             );
 
+            Debug.WriteLine(
+                $"[Adaptive] Initial capture: " +
+                $"{initialBounds.Width}x{initialBounds.Height}"
+            );
+
+            var initialStopwatch = Stopwatch.StartNew();
             DetectionResult current = DetectRegion(
                 initialBounds,
                 cursorX,
                 cursorY
+            );
+            initialStopwatch.Stop();
+
+            Debug.WriteLine(
+                $"[Adaptive] Initial detection: " +
+                $"{initialStopwatch.Elapsed.TotalMilliseconds:F2} ms"
             );
 
             try
@@ -248,7 +262,9 @@ namespace GameLingo.Services
             Rectangle bounds,
             int cursorX,
             int cursorY,
-            DetectionResult? previous = null)
+            DetectionResult? previous = null
+            )
+
         {
             Bitmap bitmap =
                 _screenCapture.CaptureRegion(bounds);
@@ -299,7 +315,9 @@ namespace GameLingo.Services
                 bitmap.Dispose();
                 throw;
             }
+
         }
+
 
 
 
