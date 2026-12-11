@@ -1,3 +1,4 @@
 <Solution>
+  <Project Path="GameLingo.Tests/GameLingo.Tests.csproj" />
   <Project Path="GameLingo/GameLingo.csproj" />
 </Solution>
